@@ -5,7 +5,7 @@
 //! actions answer 200 with an empty body, because the client treats any body as an error.
 
 use crate::database::{AbRow, DeviceRow};
-use crate::oidc::ClientLoginState;
+use crate::oidc::{ClientLoginState, Login};
 use crate::panel::{hex, Panel};
 use crate::peer::PeerMap;
 use axum::{
@@ -435,7 +435,8 @@ async fn login_options(Extension(panel): Extension<Arc<Panel>>) -> Response {
 }
 
 /// A new token for a signed-in user, as the answer the client expects after a login.
-async fn token_response(panel: &Panel, name: &str, device_id: &str) -> Response {
+async fn token_response(panel: &Panel, login: &Login, device_id: &str) -> Response {
+    let name = login.user.as_str();
     let token = hex(&randombytes(32));
     let db = &panel.pm.db;
     let accounts = &panel.pm.accounts;
@@ -445,7 +446,10 @@ async fn token_response(panel: &Panel, name: &str, device_id: &str) -> Response 
     {
         log::warn!("SimpleDesk API: removing expired logins failed: {}", err);
     }
-    if let Err(err) = db.insert_api_token(&token_hash(&token), name, device_id).await {
+    if let Err(err) = db
+        .insert_api_token(&token_hash(&token), name, device_id, &login.sub, &login.sid)
+        .await
+    {
         log::error!("SimpleDesk API: saving token failed: {}", err);
         return api_error(StatusCode::BAD_REQUEST, "Serverfehler.");
     }
@@ -498,9 +502,9 @@ async fn oidc_auth_query(
         .await
     {
         ClientLoginState::Waiting => Json(json!({ "error": "No authed oidc is found" })).into_response(),
-        ClientLoginState::Done(user) => {
-            take_device(&panel, &user, field("id"), field("uuid")).await;
-            token_response(&panel, &user, field("id")).await
+        ClientLoginState::Done(login) => {
+            take_device(&panel, &login.user, field("id"), field("uuid")).await;
+            token_response(&panel, &login, field("id")).await
         }
         ClientLoginState::Unknown => {
             api_error(StatusCode::BAD_REQUEST, "Die Anmeldung ist abgelaufen. Bitte noch einmal starten.")
@@ -546,16 +550,21 @@ struct HeartbeatRequest {
     /// The modified_at of the settings the device applied last.
     #[serde(default)]
     modified_at: i64,
+    /// The connections that run on the device now, by number.
+    #[serde(default)]
+    conns: Vec<i64>,
 }
 
 /// Every few seconds from each device (without a token). The answer tells the device the ID
 /// an admin gave it: `assigned_id` differs from its ID, so it switches to it. When the
 /// "Zentrale Einstellungen" for the device changed, it also carries `strategy` and
-/// `modified_at`, as the open client expects them (see strategy.rs).
+/// `modified_at`, as the open client expects them (see strategy.rs). `disconnect` names the
+/// connections the device ends at once, because the provider ended the login they were
+/// opened with (see login_check.rs).
 async fn heartbeat(Extension(panel): Extension<Arc<Panel>>, body: Bytes) -> Response {
     let pm = &panel.pm;
     let req = serde_json::from_slice::<HeartbeatRequest>(&body).ok();
-    let (assigned, strategy) = match req
+    let (assigned, strategy, disconnect) = match req
         .as_ref()
         .and_then(|req| base64::decode(req.uuid.trim()).ok().map(|uuid| (req, uuid)))
     {
@@ -569,9 +578,10 @@ async fn heartbeat(Extension(panel): Extension<Arc<Panel>>, body: Bytes) -> Resp
                 }
             };
             let strategy = crate::strategy::for_heartbeat(pm, req.id.trim(), &uuid, req.modified_at).await;
-            (assigned, strategy)
+            let disconnect = crate::login_check::disconnects(pm, req.id.trim(), &uuid, &req.conns).await;
+            (assigned, strategy, disconnect)
         }
-        None => (None, None),
+        None => (None, None, Vec::new()),
     };
     let mut res = json!({
         "simpledesk": {
@@ -582,6 +592,9 @@ async fn heartbeat(Extension(panel): Extension<Arc<Panel>>, body: Bytes) -> Resp
     if let Some((strategy, modified_at)) = strategy {
         res["strategy"] = strategy;
         res["modified_at"] = json!(modified_at);
+    }
+    if !disconnect.is_empty() {
+        res["disconnect"] = json!(disconnect);
     }
     Json(res).into_response()
 }
@@ -990,7 +1003,11 @@ mod tests {
     /// itself is tested in oidc.rs).
     async fn login(panel: &Arc<Panel>, name: &str) -> String {
         panel.pm.db.ensure_external_user(name).await.unwrap();
-        let res = json_of(super::token_response(panel, name, "Felix-Work-PC").await).await;
+        let login = crate::oidc::Login {
+            user: name.to_owned(),
+            ..Default::default()
+        };
+        let res = json_of(super::token_response(panel, &login, "Felix-Work-PC").await).await;
         assert_eq!(res["type"], "access_token");
         assert_eq!(res["user"]["name"], name);
         res["access_token"].as_str().unwrap().to_owned()

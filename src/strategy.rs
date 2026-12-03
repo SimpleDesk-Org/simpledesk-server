@@ -666,7 +666,7 @@ mod tests {
 
     async fn signed_in(panel: &Arc<Panel>, user: &str) -> String {
         panel.pm.db.ensure_external_user(user).await.unwrap();
-        format!("simpledesk_session={}", panel.start_session(user).await.unwrap())
+        format!("simpledesk_session={}", panel.start_session(user, "", "").await.unwrap())
     }
 
     fn page(path: &str, cookie: &str) -> Request<Body> {

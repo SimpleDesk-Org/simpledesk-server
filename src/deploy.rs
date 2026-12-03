@@ -554,8 +554,8 @@ mod tests {
         for user in ["felix", "anna"] {
             db.ensure_external_user(user).await.unwrap();
         }
-        let felix = format!("simpledesk_session={}", panel.start_session("felix").await.unwrap());
-        let anna = format!("simpledesk_session={}", panel.start_session("anna").await.unwrap());
+        let felix = format!("simpledesk_session={}", panel.start_session("felix", "", "").await.unwrap());
+        let anna = format!("simpledesk_session={}", panel.start_session("anna", "", "").await.unwrap());
         assert!(db.create_group("Lager").await.unwrap());
         let book = db.create_shared_ab("felix", "Rathaus").await.unwrap().unwrap();
         db.insert_peer("123456789", b"uuid-neu", b"pk", "").await.unwrap();

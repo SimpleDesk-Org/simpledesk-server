@@ -250,6 +250,18 @@ impl Database {
         self.add_column("api_token", "last_used", "datetime").await?;
         self.add_column("panel_user", "last_login", "datetime").await?;
         self.add_column("panel_user", "blocked", "integer not null default 0").await?;
+        // The login at the provider behind a token or session: `sub` and `sid` of the ID token,
+        // which login_check.rs asks the provider about. '' in rows from before.
+        for table in ["api_token", "panel_session"] {
+            self.add_column(table, "oidc_sub", "varchar(100) not null default ''").await?;
+            self.add_column(table, "oidc_sid", "varchar(100) not null default ''").await?;
+        }
+        // The client token a connection was opened with, while it runs, so the connection can
+        // be ended when the provider ends the login.
+        self.add_column("audit_log", "token_hash", "varchar(64) not null default ''").await?;
+        sqlx::query("create index if not exists index_audit_token on audit_log (token_hash) where token_hash != ''")
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
         self.create_id_tables().await?;
         // "Zentrale Einstellungen": options for all devices (scope 'all', target ''), a group
         // (scope 'group', target the group name) or a device (scope 'device', target its uuid
@@ -416,11 +428,14 @@ impl Database {
         Ok(())
     }
 
-    pub async fn insert_api_token(&self, token_hash: &str, user: &str, device_id: &str) -> ResultType<()> {
-        sqlx::query("insert into api_token(token_hash, user, device_id) values(?, ?, ?)")
+    /// A client token of `user`, who signed in at the provider as `sub` with login `sid`.
+    pub async fn insert_api_token(&self, token_hash: &str, user: &str, device_id: &str, sub: &str, sid: &str) -> ResultType<()> {
+        sqlx::query("insert into api_token(token_hash, user, device_id, oidc_sub, oidc_sid) values(?, ?, ?, ?, ?)")
             .bind(token_hash)
             .bind(user)
             .bind(device_id)
+            .bind(sub)
+            .bind(sid)
             .execute(self.pool.get().await?.deref_mut())
             .await?;
         Ok(())
@@ -458,10 +473,13 @@ impl Database {
         Ok(())
     }
 
-    pub async fn insert_panel_session(&self, token_hash: &str, user: &str) -> ResultType<()> {
-        sqlx::query("insert into panel_session(token_hash, user) values(?, ?)")
+    /// A panel session of `user`, who signed in at the provider as `sub` with login `sid`.
+    pub async fn insert_panel_session(&self, token_hash: &str, user: &str, sub: &str, sid: &str) -> ResultType<()> {
+        sqlx::query("insert into panel_session(token_hash, user, oidc_sub, oidc_sid) values(?, ?, ?, ?)")
             .bind(token_hash)
             .bind(user)
+            .bind(sub)
+            .bind(sid)
             .execute(self.pool.get().await?.deref_mut())
             .await?;
         Ok(())
@@ -511,6 +529,92 @@ impl Database {
             .execute(conn.deref_mut())
             .await?;
         Ok(())
+    }
+
+    /// The logins at the provider (`sub`, `sid`) behind client tokens younger than
+    /// `token_days` and panel sessions younger than `session_hours`, each once.
+    pub async fn provider_logins(&self, token_days: i64, session_hours: i64) -> ResultType<Vec<(String, String)>> {
+        Ok(sqlx::query_as::<_, (String, String)>(
+            "select oidc_sub, oidc_sid from api_token
+                where oidc_sub != '' and oidc_sid != '' and created_at > datetime('now', ?)
+             union
+             select oidc_sub, oidc_sid from panel_session
+                where oidc_sub != '' and oidc_sid != '' and created_at > datetime('now', ?)
+             order by 1, 2",
+        )
+        .bind(format!("-{} days", token_days))
+        .bind(format!("-{} hours", session_hours))
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?)
+    }
+
+    /// Ends the client tokens and panel sessions that know no login at the provider (from
+    /// before the provider sent `sid`); returns how many.
+    pub async fn delete_logins_without_sid(&self) -> ResultType<u64> {
+        let mut conn = self.pool.get().await?;
+        let mut ended = 0;
+        for table in ["api_token", "panel_session"] {
+            ended += sqlx::query(&format!("delete from {} where oidc_sub = '' or oidc_sid = ''", table))
+                .execute(conn.deref_mut())
+                .await?
+                .rows_affected();
+        }
+        Ok(ended)
+    }
+
+    /// Ends the client tokens and panel sessions of one login at the provider.
+    pub async fn delete_provider_logins(&self, sub: &str, sid: &str) -> ResultType<EndedLogins> {
+        let mut conn = self.pool.get().await?;
+        let tokens = sqlx::query_as::<_, (String, String)>(
+            "select token_hash, user from api_token where oidc_sub = ? and oidc_sid = ?",
+        )
+        .bind(sub)
+        .bind(sid)
+        .fetch_all(conn.deref_mut())
+        .await?;
+        let session_users = sqlx::query_scalar::<_, String>(
+            "select user from panel_session where oidc_sub = ? and oidc_sid = ?",
+        )
+        .bind(sub)
+        .bind(sid)
+        .fetch_all(conn.deref_mut())
+        .await?;
+        for table in ["api_token", "panel_session"] {
+            sqlx::query(&format!("delete from {} where oidc_sub = ? and oidc_sid = ?", table))
+                .bind(sub)
+                .bind(sid)
+                .execute(conn.deref_mut())
+                .await?;
+        }
+        let mut users: Vec<String> = tokens
+            .iter()
+            .map(|(_, user)| user.clone())
+            .chain(session_users.iter().cloned())
+            .collect();
+        users.sort();
+        users.dedup();
+        Ok(EndedLogins {
+            sessions: session_users.len(),
+            tokens: tokens.into_iter().map(|(hash, _)| hash).collect(),
+            users,
+        })
+    }
+
+    /// Connections opened with this client token that have not ended and began after `since`:
+    /// device guid and connection number.
+    pub async fn open_conns_of_token(&self, token_hash: &str, since: u64) -> ResultType<Vec<(Vec<u8>, i64)>> {
+        let rows = sqlx::query_as::<_, (Option<Vec<u8>>, i64)>(
+            "select device_guid, conn_id from audit_log where token_hash = ? and kind = 'conn'
+                and ended_at is null and created_at >= ?",
+        )
+        .bind(token_hash)
+        .bind(since as i64)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(guid, conn_id)| Some((guid?, conn_id)))
+            .collect())
     }
 
     /// Tests: moves the logins of a user `hours` into the past.
@@ -932,7 +1036,7 @@ impl Database {
     pub async fn insert_audit(&self, row: &NewAudit) -> ResultType<i64> {
         let done = sqlx::query(
             "insert into audit_log(created_at, kind, device_guid, device_id, user, peer_id, peer_name,
-                ip, conn_id, authorized, detail) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ip, conn_id, authorized, detail, token_hash) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(row.created_at as i64)
         .bind(row.kind)
@@ -945,6 +1049,7 @@ impl Database {
         .bind(row.conn_id)
         .bind(row.authorized as i64)
         .bind(&row.detail)
+        .bind(&row.token_hash)
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(done.last_insert_rowid())
@@ -976,8 +1081,9 @@ impl Database {
         Ok(())
     }
 
+    /// The connection ended; the log does not need its token any more.
     pub async fn end_audit_conn(&self, id: i64, ended_at: u64) -> ResultType<()> {
-        sqlx::query("update audit_log set ended_at = ? where id = ?")
+        sqlx::query("update audit_log set ended_at = ?, token_hash = '' where id = ?")
             .bind(ended_at as i64)
             .bind(id)
             .execute(self.pool.get().await?.deref_mut())
@@ -1381,6 +1487,17 @@ pub struct NewAudit {
     pub conn_id: i64,
     pub authorized: bool,
     pub detail: String,
+    /// The client token of a connection while it runs, '' for none.
+    pub token_hash: String,
+}
+
+/// The client tokens and panel sessions of a login the provider ended.
+pub struct EndedLogins {
+    /// Hashes of the client tokens.
+    pub tokens: Vec<String>,
+    pub sessions: usize,
+    /// Whose logins they were, sorted.
+    pub users: Vec<String>,
 }
 
 /// A row of the log as the page "Protokoll" shows it.

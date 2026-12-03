@@ -447,7 +447,7 @@ mod tests {
         let mut cookies = Vec::new();
         for user in ["felix", "anna"] {
             panel.pm.db.ensure_external_user(user).await.unwrap();
-            cookies.push(format!("simpledesk_session={}", panel.start_session(user).await.unwrap()));
+            cookies.push(format!("simpledesk_session={}", panel.start_session(user, "", "").await.unwrap()));
         }
         let get = |cookie: &str| Request::get("/relays").header(header::COOKIE, cookie).body(Body::empty()).unwrap();
         let res = crate::panel::router(panel.clone()).oneshot(get(&cookies[1])).await.unwrap();

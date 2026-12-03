@@ -11,6 +11,9 @@
 //! The client signs in like this (src/hbbs_http/account.rs of the client): it asks
 //! /api/oidc/auth for a code and an address, opens the address in the browser and asks
 //! /api/oidc/auth-query with the code every second until the login in the browser is done.
+//!
+//! Every token and panel session keeps `sub` and `sid` of the ID token, so login_check.rs can
+//! ask the provider's check endpoint (Eider) once a minute whether the login still holds.
 
 use crate::common::get_arg;
 use crate::panel::hex;
@@ -30,6 +33,16 @@ const CLIENT_LOGIN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// At most this many logins on their way, so requests without a login cannot fill the memory.
 const MAX_PENDING: usize = 1000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Who signed in at the provider: the user name SimpleDesk uses, and `sub` and `sid` of the
+/// ID token, which login_check.rs asks the provider about.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Login {
+    pub(crate) user: String,
+    pub(crate) sub: String,
+    /// The provider's login session; '' if the provider sends none.
+    pub(crate) sid: String,
+}
 
 #[derive(Clone)]
 pub(crate) struct OidcConfig {
@@ -93,13 +106,15 @@ struct ClientLogin {
     uuid: String,
     started: Instant,
     /// Set when the login in the browser is done.
-    user: Option<String>,
+    login: Option<Login>,
 }
 
 #[derive(Clone)]
 struct Endpoints {
     authorization: String,
     token: String,
+    /// Eider: where login_check.rs asks whether a login still holds; None at other providers.
+    check: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +122,8 @@ struct Discovery {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
+    #[serde(default)]
+    check_endpoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,14 +138,56 @@ struct Claims {
     nonce: String,
     #[serde(default)]
     preferred_username: String,
+    /// Eider: the login, tied to the account and its security stamp.
+    #[serde(default)]
+    sid: String,
+}
+
+#[derive(Deserialize)]
+struct CheckAnswer {
+    active: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    notice: String,
+}
+
+/// What the provider's check endpoint says about a login.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Verdict {
+    Active,
+    /// The login is over: SimpleDesk ends its tokens and sessions.
+    Ended(Reason),
+    /// The provider did not understand the question (400); asked again next round.
+    Unclear(String),
+}
+
+/// Why the provider ended a login.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Reason {
+    /// SimpleDesk is switched off at the provider.
+    Off,
+    /// Maintenance; the provider's notice, '' for none.
+    Maintenance(String),
+    /// Account gone or blocked, signed out everywhere, new password, no Lizenz and the like.
+    SignedOut,
+}
+
+/// Why the provider could not answer. Nothing is ended then.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CheckError {
+    /// 401: the provider refuses OIDC_CLIENT_SECRET.
+    WrongSecret,
+    /// Not reachable, too slow, 5xx or an answer that makes no sense.
+    Unavailable(String),
 }
 
 /// What /api/oidc/auth-query answers.
 pub(crate) enum ClientLoginState {
     /// The browser login is not done yet.
     Waiting,
-    /// Done; the client gets a token for this user. The entry is gone afterwards.
-    Done(String),
+    /// Done; the client gets a token for this login. The entry is gone afterwards.
+    Done(Login),
     /// Unknown code, wrong device or expired.
     Unknown,
 }
@@ -167,6 +226,10 @@ impl Oidc {
         let endpoints = Endpoints {
             authorization: discovery.authorization_endpoint,
             token: discovery.token_endpoint,
+            check: discovery
+                .check_endpoint
+                .map(|check| check.trim().to_owned())
+                .filter(|check| !check.is_empty()),
         };
         *cached = Some(endpoints.clone());
         Ok(endpoints)
@@ -209,9 +272,52 @@ impl Oidc {
         Ok(url.to_string())
     }
 
+    /// The provider's check endpoint, None if its discovery document names none. Then the
+    /// document is fetched again next time, so a provider that gains the endpoint with an
+    /// update is noticed without a restart.
+    pub(crate) async fn check_endpoint(&self) -> ResultType<Option<String>> {
+        let endpoints = self.endpoints().await?;
+        if endpoints.check.is_none() {
+            *self.endpoints.lock().await = None;
+        }
+        Ok(endpoints.check)
+    }
+
+    /// Asks the check endpoint whether the login `sub`/`sid` still holds. The client
+    /// authenticates as at the token endpoint, with client_id and client_secret in the form.
+    pub(crate) async fn check(&self, endpoint: &str, sub: &str, sid: &str) -> Result<Verdict, CheckError> {
+        let form = [
+            ("sub", sub),
+            ("sid", sid),
+            ("client_id", self.config.client_id.as_str()),
+            ("client_secret", self.config.client_secret.as_str()),
+        ];
+        let unavailable = |err: reqwest::Error| CheckError::Unavailable(err.to_string());
+        let res = self.http.post(endpoint).form(&form).send().await.map_err(unavailable)?;
+        let status = res.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(CheckError::WrongSecret);
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            return Ok(Verdict::Unclear(res.text().await.unwrap_or_default()));
+        }
+        if !status.is_success() {
+            return Err(CheckError::Unavailable(format!("answered {}", status)));
+        }
+        let answer: CheckAnswer = res.json().await.map_err(unavailable)?;
+        if answer.active {
+            return Ok(Verdict::Active);
+        }
+        Ok(Verdict::Ended(match answer.reason.as_str() {
+            "off" => Reason::Off,
+            "maintenance" => Reason::Maintenance(answer.notice.trim().to_owned()),
+            _ => Reason::SignedOut,
+        }))
+    }
+
     /// The provider sent the browser back: trades the code, checks the ID token and returns
-    /// the user name and what the login was for. Each state works once.
-    pub(crate) async fn finish(&self, code: &str, state: &str) -> ResultType<(String, Purpose)> {
+    /// who signed in and what the login was for. Each state works once.
+    pub(crate) async fn finish(&self, code: &str, state: &str) -> ResultType<(Login, Purpose)> {
         let Some(pending) = self.pending.lock().await.remove(state) else {
             bail!("unknown or used state");
         };
@@ -237,14 +343,19 @@ impl Oidc {
             bail!("nonce of the ID token does not match");
         }
         let user = if claims.preferred_username.trim().is_empty() {
-            claims.sub
+            claims.sub.clone()
         } else {
             claims.preferred_username.trim().to_owned()
         };
         if user.is_empty() || user.len() > 100 {
             bail!("the ID token names no usable user");
         }
-        Ok((user, pending.purpose))
+        let login = Login {
+            user,
+            sub: claims.sub,
+            sid: claims.sid,
+        };
+        Ok((login, pending.purpose))
     }
 
     fn check_id_token(&self, id_token: &str) -> ResultType<Claims> {
@@ -272,7 +383,7 @@ impl Oidc {
                     device_id: device_id.to_owned(),
                     uuid: uuid.to_owned(),
                     started: Instant::now(),
-                    user: None,
+                    login: None,
                 },
             );
         }
@@ -282,10 +393,10 @@ impl Oidc {
 
     /// The browser login for a client is done. Returns the device ID, so the page can name the
     /// device that is now signed in; None if the client login is unknown or expired.
-    pub(crate) async fn client_login_done(&self, code: &str, user: &str) -> Option<String> {
+    pub(crate) async fn client_login_done(&self, code: &str, done: &Login) -> Option<String> {
         match self.client_logins.lock().await.get_mut(code) {
             Some(login) if login.started.elapsed() < CLIENT_LOGIN_LIFETIME => {
-                login.user = Some(user.to_owned());
+                login.login = Some(done.clone());
                 Some(login.device_id.clone())
             }
             _ => None,
@@ -304,11 +415,11 @@ impl Oidc {
         {
             return ClientLoginState::Unknown;
         }
-        match login.user.clone() {
+        match login.login.clone() {
             None => ClientLoginState::Waiting,
-            Some(user) => {
+            Some(done) => {
                 logins.remove(code);
-                ClientLoginState::Done(user)
+                ClientLoginState::Done(done)
             }
         }
     }
@@ -317,20 +428,29 @@ impl Oidc {
 #[cfg(test)]
 pub(crate) mod test_provider {
     //! A small OIDC provider for the tests: discovery, an authorize address that is never
-    //! opened, and a token endpoint that checks code, secret and PKCE and issues an HS256
-    //! ID token for the user and nonce the test set.
+    //! opened, a token endpoint that checks code, secret and PKCE and issues an HS256
+    //! ID token for the user and nonce the test set (sub "sub-<user>", sid "sid-<user>"), and
+    //! a check endpoint as Eider has it.
 
+    use super::{Oidc, OidcConfig};
     use axum::{
         extract::{Extension, Form},
-        http::StatusCode,
+        http::{header, HeaderMap, StatusCode},
         response::IntoResponse,
         routing::{get, post},
         Json, Router,
     };
     use hbb_common::tokio::{self, sync::Mutex};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sodiumoxide::crypto::hash::sha256;
-    use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
 
     pub(crate) const SECRET: &str = "test-secret-of-simpledesk";
 
@@ -345,6 +465,26 @@ pub(crate) mod test_provider {
         pub(crate) issuer: String,
         /// Codes the test hands out, with what the token endpoint issues for them.
         pub(crate) grants: Mutex<HashMap<String, Grant>>,
+        /// Whether the discovery document names the check endpoint.
+        pub(crate) with_check: AtomicBool,
+        /// What the check endpoint answers for (sub, sid); `{"active": true}` for the rest.
+        pub(crate) answers: Mutex<HashMap<(String, String), Value>>,
+        /// A status the check endpoint answers with instead, such as 503.
+        pub(crate) check_status: Mutex<Option<StatusCode>>,
+        /// Every (sub, sid) the check endpoint answered about, in order.
+        pub(crate) asked: Mutex<Vec<(String, String)>>,
+    }
+
+    /// SimpleDesk's side of the provider, with this client secret.
+    pub(crate) fn oidc(issuer: &str, secret: &str) -> Oidc {
+        Oidc::new(OidcConfig {
+            issuer: issuer.to_owned(),
+            client_id: "simpledesk".to_owned(),
+            client_secret: secret.to_owned(),
+            name: "Eider".to_owned(),
+            redirect_uri: "http://localhost:21114/oidc/callback".to_owned(),
+        })
+        .unwrap()
     }
 
     pub(crate) async fn start() -> Arc<Provider> {
@@ -353,10 +493,15 @@ pub(crate) mod test_provider {
         let provider = Arc::new(Provider {
             issuer: format!("http://{addr}"),
             grants: Default::default(),
+            with_check: AtomicBool::new(true),
+            answers: Default::default(),
+            check_status: Default::default(),
+            asked: Default::default(),
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
             .route("/oauth/token", post(token))
+            .route("/oauth/check", post(check))
             .layer(Extension(provider.clone()));
         let server = axum::Server::from_tcp(listener).unwrap().serve(app.into_make_service());
         tokio::spawn(server);
@@ -364,11 +509,41 @@ pub(crate) mod test_provider {
     }
 
     async fn discovery(Extension(provider): Extension<Arc<Provider>>) -> impl IntoResponse {
-        Json(json!({
+        let mut discovery = json!({
             "issuer": provider.issuer,
             "authorization_endpoint": format!("{}/oauth/authorize", provider.issuer),
             "token_endpoint": format!("{}/oauth/token", provider.issuer),
-        }))
+        });
+        if provider.with_check.load(Ordering::SeqCst) {
+            discovery["check_endpoint"] = json!(format!("{}/oauth/check", provider.issuer));
+        }
+        Json(discovery)
+    }
+
+    /// Eider's check endpoint: client authentication as at the token endpoint (SimpleDesk
+    /// sends it in the form, so HTTP Basic counts as wrong here), then whether the login holds.
+    async fn check(
+        Extension(provider): Extension<Arc<Provider>>,
+        headers: HeaderMap,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        if let Some(status) = *provider.check_status.lock().await {
+            return (status, Json(json!({"error": "server_error"})));
+        }
+        let field = |name: &str| form.get(name).cloned().unwrap_or_default();
+        if headers.contains_key(header::AUTHORIZATION)
+            || field("client_id") != "simpledesk"
+            || field("client_secret") != SECRET
+        {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"})));
+        }
+        let login = (field("sub"), field("sid"));
+        if login.0.is_empty() || login.1.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_request"})));
+        }
+        provider.asked.lock().await.push(login.clone());
+        let answer = provider.answers.lock().await.get(&login).cloned();
+        (StatusCode::OK, Json(answer.unwrap_or_else(|| json!({"active": true}))))
     }
 
     async fn token(
@@ -394,8 +569,9 @@ pub(crate) mod test_provider {
             .unwrap()
             .as_secs();
         let claims = json!({
-            "iss": provider.issuer, "sub": "42", "aud": "simpledesk", "iat": now, "exp": now + 300,
-            "nonce": grant.nonce, "name": grant.user, "preferred_username": grant.user,
+            "iss": provider.issuer, "sub": format!("sub-{}", grant.user), "aud": "simpledesk",
+            "iat": now, "exp": now + 300, "nonce": grant.nonce, "name": grant.user,
+            "preferred_username": grant.user, "sid": format!("sid-{}", grant.user),
         });
         let id_token = jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
@@ -523,6 +699,9 @@ mod tests {
         let cookie = set_cookie.split(';').next().unwrap().to_owned();
         let page = text(call(&panel, "GET", "/", Some(&cookie), None).await).await;
         assert!(page.contains("felix"), "{page}");
+        // The session keeps the login at the provider, for the regular check.
+        let logins = panel.pm.db.provider_logins(14, 8).await.unwrap();
+        assert_eq!(logins, vec![("sub-felix".to_owned(), "sid-felix".to_owned())]);
         // The account has no password here; the client is sent to the button.
         let body = json!({"username": "felix", "password": "!", "type": "account"});
         let res = json_of(call(&panel, "POST", "/api/login", None, Some(body)).await).await;
@@ -593,6 +772,9 @@ mod tests {
         assert_eq!(done["user"]["name"], "felix");
         assert_eq!(done["user"]["info"], json!({}));
         assert_eq!(done["user"]["is_admin"], false);
+        // The token keeps the login at the provider, for the regular check.
+        let logins = panel.pm.db.provider_logins(14, 8).await.unwrap();
+        assert_eq!(logins, vec![("sub-felix".to_owned(), "sid-felix".to_owned())]);
         // The device belongs to felix now.
         let owner = panel.pm.db.device_owner("Felix-Work-PC").await.unwrap();
         assert_eq!(owner, Some(("felix".to_owned(), String::new())));
