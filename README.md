@@ -26,6 +26,23 @@ Es gibt keine Konten mit Benutzername und Passwort in SimpleDesk. Panel und Clie
 
 Der Anbieter muss Discovery, den Code-Flow mit PKCE (S256) und ein ID-Token mit HS256 und dem Client-Geheimnis können. Ein Konto aus dem Anbieter hat hier kein eigenes Passwort.
 
+## Prüfung bei Eider jede Minute
+
+SimpleDesk fragt Eider jede Minute, ob die Anmeldungen noch gelten. Das läuft von selbst, sobald Eider in seinem Discovery-Dokument einen `check_endpoint` nennt und im ID-Token eine `sid` schickt. Ohne `OIDC_ISSUER` oder ohne `check_endpoint` ändert sich nichts.
+
+Was du in Eider tust, gilt in SimpleDesk binnen einer Minute:
+
+| In Eider | In SimpleDesk |
+|---|---|
+| Verwaltung → Dienste: SimpleDesk auf „Aus“ | Alle werden in Client und Panel abgemeldet, laufende Verbindungen werden getrennt. Wer sich verbinden will, sieht „SimpleDesk ist gerade abgeschaltet.“ |
+| SimpleDesk in Wartung | Wie „Aus“, nur Eider-Admins bleiben angemeldet. Der Client zeigt den Hinweis aus Eider, ohne Hinweis „SimpleDesk wird gerade gewartet. Bitte versuche es später noch einmal.“ |
+| Konto sperren, Lizenz wegnehmen, „Überall abmelden“, neues Passwort | Die Person wird abgemeldet, ihre laufenden Verbindungen werden getrennt. |
+
+- **Abgemeldet** heißt: Die Anmeldung in Client und Panel gilt nicht mehr. Der Client zeigt das beim nächsten Abruf (Adressbuch, Neustart). Ist SimpleDesk in Eider wieder an, meldet man sich neu an.
+- **Getrennt** werden die Verbindungen, die mit dieser Anmeldung aufgebaut wurden, direkte und über ein Relay. Das gesteuerte Gerät beendet sie selbst, sobald es die Antwort auf seinen Heartbeat bekommt (alle 3 Sekunden). Verbindungen ohne Anmeldung (nur ohne `LOGIN_REQUIRED=Y` möglich) trennt SimpleDesk nicht.
+- **Eider nicht erreichbar**, zum Beispiel beim Neustart nach einem Update, oder Eider antwortet mit einem Fehler: Niemand wird abgemeldet, im Log steht eine Warnung. Passt `OIDC_CLIENT_SECRET` nicht zu Eider, steht dort ein Fehler mit `invalid_client`.
+- **Nach dem Update** auf diese Version endet jede Anmeldung von vorher einmal, weil sie die `sid` noch nicht kennt. Man meldet sich neu an. Laufende Verbindungen bleiben dabei bestehen.
+
 ## Admins, Rechte und Ablauf der Anmeldung
 
 | Variable | Bedeutung |
@@ -42,7 +59,7 @@ Der Anbieter muss Discovery, den Code-Flow mit PKCE (S256) und ein ID-Token mit 
 - **Besitzer:** Ein Gerät gehört dem, der sich zuletzt im Client darauf anmeldet. Meldet sich ein Admin an, bleibt der Besitzer gleich. Auf der Seite „Geräte“ können Admins Besitzer und Gruppe von Hand setzen.
 - **Gruppen** legen Admins auf der Seite „Benutzer“ an. Dort fügen sie auch Leute hinzu.
 - **Abmelden** (Seite „Benutzer“) beendet alle Anmeldungen einer Person in Clients und Panel. Danach kann sie sich wieder anmelden. **Sperren** meldet sie ab, und sie kommt nicht mehr herein, bis ein Admin sie entsperrt.
-- **Ablauf:** Eider gibt keine Refresh-Tokens heraus. SimpleDesk prüft die Lizenz also nur bei der Anmeldung. Verliert jemand bei Eider die Lizenz, bleibt er höchstens `TOKEN_DAYS` Tage angemeldet. Soll es sofort gelten, klick auf „Sperren“. Ist die Anmeldung abgelaufen, meldet sich der Client von selbst ab.
+- **Ablauf:** Eider gibt keine Refresh-Tokens heraus. Der Client bleibt höchstens `TOKEN_DAYS` Tage angemeldet, dann meldet er sich von selbst ab. Was Eider vorher beendet (Lizenz weg, Konto gesperrt, SimpleDesk aus), kommt über die Prüfung jede Minute an (siehe oben). Nennt Eider keinen `check_endpoint`, merkt SimpleDesk das erst bei der nächsten Anmeldung; dann hilft „Sperren“.
 
 ## IDs vergibt der Admin (`IDS_BY_ADMIN=Y`)
 

@@ -576,7 +576,7 @@ impl RendezvousServer {
                     if let Some(reason) = self.refusal(&rf.token, &rf.id, addr).await {
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_relay_response(RelayResponse {
-                            refuse_reason: reason.to_owned(),
+                            refuse_reason: reason,
                             ..Default::default()
                         });
                         Self::send_to_sink(sink, msg_out).await;
@@ -882,20 +882,26 @@ impl RendezvousServer {
     /// Always None unless LOGIN_REQUIRED=Y; then the access token must belong to a signed-in
     /// user who may control the device (an admin, its owner or a member of its group).
     /// With IDS_BY_ADMIN, a device is reachable only under the ID an admin gave it.
-    async fn refusal(&self, token: &str, id: &str, from: SocketAddr) -> Option<&'static str> {
+    /// When the provider (Eider) ended the login of the token because SimpleDesk is off or in
+    /// maintenance there, the message says so (see login_check.rs).
+    async fn refusal(&self, token: &str, id: &str, from: SocketAddr) -> Option<String> {
         if self.inner.login_required {
             let Some(user) = crate::api::token_user(&self.pm, token).await else {
+                if let Some(message) = crate::login_check::refusal_message(&self.pm, token).await {
+                    log::info!("Connection to {} from {} refused: {}", id, from, message);
+                    return Some(message);
+                }
                 log::info!("Connection to {} from {} refused: not signed in", id, from);
-                return Some(LOGIN_REQUIRED_MESSAGE);
+                return Some(LOGIN_REQUIRED_MESSAGE.to_owned());
             };
             if !crate::api::may_control(&self.pm, &user, id).await {
                 log::info!("Connection to {} from {} refused: {} may not control it", id, from, user);
-                return Some(NOT_ALLOWED_MESSAGE);
+                return Some(NOT_ALLOWED_MESSAGE.to_owned());
             }
         }
         if self.pm.accounts.ids_by_admin && !crate::api::id_usable(&self.pm, id).await {
             log::info!("Connection to {} from {} refused: no ID from an admin yet", id, from);
-            return Some(NO_ID_MESSAGE);
+            return Some(NO_ID_MESSAGE.to_owned());
         }
         None
     }
@@ -1042,7 +1048,7 @@ impl RendezvousServer {
         if let Some(reason) = self.refusal(&ph.token, &ph.id, addr).await {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
-                other_failure: reason.to_owned(),
+                other_failure: reason,
                 ..Default::default()
             });
             return Ok((msg_out, None));
@@ -1959,7 +1965,7 @@ mod tests {
         rs.pm.db.ensure_external_user(user).await.unwrap();
         let token = format!("token-of-{user}");
         let hash = crate::api::token_hash(&token);
-        rs.pm.db.insert_api_token(&hash, user, "").await.unwrap();
+        rs.pm.db.insert_api_token(&hash, user, "", "", "").await.unwrap();
         token
     }
 
@@ -2013,6 +2019,50 @@ mod tests {
     }
 
     #[hbb_common::tokio::test]
+    async fn the_client_learns_why_eider_ended_its_login() {
+        use crate::login_check::{check_once, MAINTENANCE_MESSAGE, OFF_MESSAGE};
+        use crate::oidc::test_provider::{self, SECRET};
+        let provider = test_provider::start().await;
+        let oidc = test_provider::oidc(&provider.issuer, SECRET);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rs = test_server_with(&dir, true).await;
+        rs.pm.accounts = Arc::new(crate::accounts::Accounts::with_admins("felix"));
+        rs.pm.db.ensure_external_user("felix").await.unwrap();
+        let token = "token-of-felix-at-eider";
+        let hash = crate::api::token_hash(token);
+        rs.pm.db.insert_api_token(&hash, "felix", "", "sub-felix", "sid-felix").await.unwrap();
+        let requester: SocketAddr = "203.0.113.9:4000".parse().unwrap();
+        let login = ("sub-felix".to_owned(), "sid-felix".to_owned());
+        assert_eq!(rs.refusal(token, "Felix-Home-PC", requester).await, None);
+
+        // SimpleDesk is switched off at Eider: the client is told so, not asked to sign in.
+        let off = serde_json::json!({"active": false, "reason": "off"});
+        provider.answers.lock().await.insert(login.clone(), off);
+        check_once(&oidc, &rs.pm).await;
+        let request = PunchHoleRequest {
+            id: "Felix-Home-PC".to_owned(),
+            token: token.to_owned(),
+            ..Default::default()
+        };
+        let (msg, to) = rs.handle_punch_hole_request(requester, request, "", true).await.unwrap();
+        assert!(to.is_none());
+        assert_eq!(msg.punch_hole_response().other_failure, OFF_MESSAGE);
+
+        // Maintenance without a notice.
+        let maintenance = serde_json::json!({"active": false, "reason": "maintenance"});
+        provider.answers.lock().await.insert(login.clone(), maintenance);
+        check_once(&oidc, &rs.pm).await;
+        let refusal = rs.refusal(token, "Felix-Home-PC", requester).await;
+        assert_eq!(refusal.as_deref(), Some(MAINTENANCE_MESSAGE));
+
+        // On again: the token stays ended, so the client is asked to sign in.
+        provider.answers.lock().await.clear();
+        check_once(&oidc, &rs.pm).await;
+        let refusal = rs.refusal(token, "Felix-Home-PC", requester).await;
+        assert_eq!(refusal.as_deref(), Some(LOGIN_REQUIRED_MESSAGE));
+    }
+
+    #[hbb_common::tokio::test]
     async fn only_admins_owners_and_group_members_may_connect() {
         let _punch_reqs = PUNCH_REQS_IN_USE.lock().await;
         let dir = tempfile::tempdir().unwrap();
@@ -2028,9 +2078,9 @@ mod tests {
         let db = rs.pm.db.clone();
 
         // Without owner: only the admin. Not even the existence of the ID is told.
-        assert_eq!(rs.refusal(&felix, "Anna-PC", requester).await, None);
+        assert_eq!(rs.refusal(&felix, "Anna-PC", requester).await.as_deref(), None);
         for (token, id) in [(&anna, "Anna-PC"), (&carl, "Lager-PC"), (&carl, "Nicht-Da")] {
-            assert_eq!(rs.refusal(token, id, requester).await, Some(NOT_ALLOWED_MESSAGE));
+            assert_eq!(rs.refusal(token, id, requester).await.as_deref(), Some(NOT_ALLOWED_MESSAGE));
         }
         let (msg, to) = rs
             .handle_punch_hole_request(
@@ -2053,11 +2103,11 @@ mod tests {
         assert!(db.create_group("Lager").await.unwrap());
         db.add_group_member("Lager", "ben").await.unwrap();
         assert!(db.assign_device("Lager-PC", "", "Lager").await.unwrap());
-        assert_eq!(rs.refusal(&anna, "Anna-PC", requester).await, None);
-        assert_eq!(rs.refusal(&ben, "Lager-PC", requester).await, None);
-        assert_eq!(rs.refusal(&felix, "Lager-PC", requester).await, None);
+        assert_eq!(rs.refusal(&anna, "Anna-PC", requester).await.as_deref(), None);
+        assert_eq!(rs.refusal(&ben, "Lager-PC", requester).await.as_deref(), None);
+        assert_eq!(rs.refusal(&felix, "Lager-PC", requester).await.as_deref(), None);
         for (token, id) in [(&ben, "Anna-PC"), (&anna, "Lager-PC"), (&carl, "Anna-PC"), (&carl, "Lager-PC")] {
-            assert_eq!(rs.refusal(token, id, requester).await, Some(NOT_ALLOWED_MESSAGE));
+            assert_eq!(rs.refusal(token, id, requester).await.as_deref(), Some(NOT_ALLOWED_MESSAGE));
         }
         let (_, to) = rs
             .handle_punch_hole_request(
@@ -2076,19 +2126,19 @@ mod tests {
 
         // A blocked user is not signed in any more; a removed member loses the group.
         db.set_blocked("anna", true).await.unwrap();
-        assert_eq!(rs.refusal(&anna, "Anna-PC", requester).await, Some(LOGIN_REQUIRED_MESSAGE));
+        assert_eq!(rs.refusal(&anna, "Anna-PC", requester).await.as_deref(), Some(LOGIN_REQUIRED_MESSAGE));
         db.remove_group_member("Lager", "ben").await.unwrap();
-        assert_eq!(rs.refusal(&ben, "Lager-PC", requester).await, Some(NOT_ALLOWED_MESSAGE));
+        assert_eq!(rs.refusal(&ben, "Lager-PC", requester).await.as_deref(), Some(NOT_ALLOWED_MESSAGE));
 
         // The owner stays when the device changes its ID.
         db.set_blocked("anna", false).await.unwrap();
         let peer = rs.pm.get("Anna-PC").await.unwrap();
         assert_eq!(rs.pm.change_id(peer, "Anna-PC", "Anna-Laptop").await, register_pk_response::Result::OK);
-        assert_eq!(rs.refusal(&anna, "Anna-Laptop", requester).await, None);
+        assert_eq!(rs.refusal(&anna, "Anna-Laptop", requester).await.as_deref(), None);
 
         // Without LOGIN_REQUIRED nothing is checked, as before.
         let open = test_server_with(&dir, false).await;
-        assert_eq!(open.refusal("", "Lager-PC", requester).await, None);
+        assert_eq!(open.refusal("", "Lager-PC", requester).await.as_deref(), None);
     }
 
     #[hbb_common::tokio::test]
@@ -2104,12 +2154,12 @@ mod tests {
         let db = crate::database::Database::new(path.to_str().unwrap()).await.unwrap();
         assert_eq!(db.id_assignment(b"uuid-alt").await.unwrap().as_deref(), Some("Alt-PC"));
         rs.pm.accounts = Arc::new(crate::accounts::Accounts::with_ids_by_admin("felix"));
-        assert_eq!(rs.refusal("", "Alt-PC", from).await, None);
+        assert_eq!(rs.refusal("", "Alt-PC", from).await.as_deref(), None);
 
         // A new device registers with its own ID but cannot be reached.
         online_device(&rs, "123456789", b"uuid-neu", "198.51.100.5:5000").await;
-        assert_eq!(rs.refusal("", "123456789", from).await, Some(NO_ID_MESSAGE));
-        assert_eq!(rs.refusal("", "Gibt-Es-Nicht", from).await, None);
+        assert_eq!(rs.refusal("", "123456789", from).await.as_deref(), Some(NO_ID_MESSAGE));
+        assert_eq!(rs.refusal("", "Gibt-Es-Nicht", from).await.as_deref(), None);
         let change = |old_id: &str, id: &str, uuid: &'static [u8]| RegisterPk {
             old_id: old_id.to_owned(),
             id: id.to_owned(),
@@ -2124,13 +2174,13 @@ mod tests {
         // The admin gives it an ID: until the device took it, its old ID stays unreachable.
         let uuid = b"uuid-neu".to_vec();
         assert_eq!(crate::api::assign_id(&rs.pm, "123456789", &uuid, "Rathaus-PC").await.unwrap(), Ok(()));
-        assert_eq!(rs.refusal("", "123456789", from).await, Some(NO_ID_MESSAGE));
+        assert_eq!(rs.refusal("", "123456789", from).await.as_deref(), Some(NO_ID_MESSAGE));
         assert_eq!(rs.change_id_result(&change("123456789", "Anders-PC", b"uuid-neu"), from).await, NOT_SUPPORT);
         // Another device cannot take the ID the admin gave.
         assert_eq!(rs.change_id_result(&change("Alt-PC", "Rathaus-PC", b"uuid-alt"), from).await, NOT_SUPPORT);
         assert_eq!(rs.change_id_result(&change("123456789", "Rathaus-PC", b"uuid-neu"), from).await, OK);
         assert!(rs.pm.get("Rathaus-PC").await.is_some());
-        assert_eq!(rs.refusal("", "Rathaus-PC", from).await, None);
+        assert_eq!(rs.refusal("", "Rathaus-PC", from).await.as_deref(), None);
 
         // Keeping the ID it made up works too; taken or malformed IDs are refused.
         online_device(&rs, "987654321", b"uuid-drei", "198.51.100.6:5000").await;
@@ -2140,12 +2190,12 @@ mod tests {
             assert!(res.unwrap_err().contains(error), "{new_id}");
         }
         assert_eq!(crate::api::assign_id(&rs.pm, "987654321", &uuid, "987654321").await.unwrap(), Ok(()));
-        assert_eq!(rs.refusal("", "987654321", from).await, None);
+        assert_eq!(rs.refusal("", "987654321", from).await.as_deref(), None);
 
         // Without IDS_BY_ADMIN everything is as before.
         rs.pm.accounts = Arc::new(crate::accounts::Accounts::default());
         online_device(&rs, "555555555", b"uuid-frei", "198.51.100.7:5000").await;
-        assert_eq!(rs.refusal("", "555555555", from).await, None);
+        assert_eq!(rs.refusal("", "555555555", from).await.as_deref(), None);
         assert_eq!(rs.change_id_result(&change("555555555", "Frei-PC", b"uuid-frei"), from).await, OK);
     }
 

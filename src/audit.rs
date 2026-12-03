@@ -40,13 +40,15 @@ const NONCE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_NONCES: usize = 100_000;
 const MAX_NONCE_LEN: usize = 64;
 /// The records of one connection are matched within this time.
-const CONN_MAX_SECS: u64 = 7 * 24 * 3600;
+pub(crate) const CONN_MAX_SECS: u64 = 7 * 24 * 3600;
 /// How many file names a row keeps.
 const MAX_FILES_SHOWN: usize = 5;
 
-/// Who asked hbbs for a connection: the signed-in user ('' if none) and the address hbbs saw.
+/// Who asked hbbs for a connection: the signed-in user ('' if none), the hash of the token
+/// that user connected with ('' if none) and the address hbbs saw.
 struct ConnRef {
     user: String,
+    token_hash: String,
     ip: String,
     at: Instant,
 }
@@ -60,6 +62,11 @@ lazy_static::lazy_static! {
 /// access token of the controlling client (may be empty), `from` its address.
 pub(crate) async fn new_conn_ref(pm: &PeerMap, token: &str, from: SocketAddr) -> String {
     let user = crate::api::token_user(pm, token).await.unwrap_or_default();
+    let token_hash = if user.is_empty() {
+        String::new()
+    } else {
+        crate::api::token_hash(token.trim())
+    };
     let reference = hex(uuid::Uuid::new_v4().as_bytes());
     let mut refs = CONN_REFS.lock().await;
     if refs.len() >= MAX_REFS {
@@ -72,6 +79,7 @@ pub(crate) async fn new_conn_ref(pm: &PeerMap, token: &str, from: SocketAddr) ->
         reference.clone(),
         ConnRef {
             user,
+            token_hash,
             ip: from.ip().to_string(),
             at: Instant::now(),
         },
@@ -88,6 +96,15 @@ pub(crate) async fn ref_of(reference: &str) -> Option<(String, String)> {
     refs.get(reference)
         .filter(|r| r.at.elapsed() < REF_TTL)
         .map(|r| (r.user.clone(), r.ip.clone()))
+}
+
+/// The hash of the token a connection reference was made with, '' if none or unknown.
+pub(crate) async fn token_hash_of_ref(reference: &str) -> String {
+    let refs = CONN_REFS.lock().await;
+    refs.get(reference)
+        .filter(|r| r.at.elapsed() < REF_TTL)
+        .map(|r| r.token_hash.clone())
+        .unwrap_or_default()
 }
 
 /// Notes the nonce of a record; false if the record came before (a retry of a stored record).
@@ -121,7 +138,7 @@ fn text(record: &Map<String, Value>, key: &str) -> String {
 }
 
 /// The guid of the device registered with this ID and uuid.
-async fn registered_guid(pm: &PeerMap, id: &str, uuid: &[u8]) -> Option<Vec<u8>> {
+pub(crate) async fn registered_guid(pm: &PeerMap, id: &str, uuid: &[u8]) -> Option<Vec<u8>> {
     let peer = pm.get(id).await?;
     let peer = peer.read().await;
     (!peer.uuid.is_empty() && &peer.uuid[..] == uuid && !peer.guid.is_empty()).then(|| peer.guid.clone())
@@ -199,10 +216,12 @@ async fn conn_record(pm: &PeerMap, guid: Vec<u8>, id: String, record: &Map<Strin
     let conn_id = record.get("conn_id").and_then(Value::as_i64).unwrap_or_default();
     let action = text(record, "action");
     if action == "new" {
-        let (user, ip) = match ref_of(&text(record, "conn_audit_ref")).await {
+        let reference = text(record, "conn_audit_ref");
+        let (user, ip) = match ref_of(&reference).await {
             Some(found) => found,
             None => (String::new(), text(record, "ip")),
         };
+        let token_hash = token_hash_of_ref(&reference).await;
         let row = NewAudit {
             created_at: now,
             kind: "conn",
@@ -211,6 +230,7 @@ async fn conn_record(pm: &PeerMap, guid: Vec<u8>, id: String, record: &Map<Strin
             user,
             ip: short(&ip, 64),
             conn_id,
+            token_hash,
             ..Default::default()
         };
         db.insert_audit(&row).await?;
@@ -497,7 +517,7 @@ mod tests {
         pm.db.insert_peer("Rathaus-PC", b"uuid-rathaus", b"pk", "").await.unwrap();
         pm.db.ensure_external_user("felix").await.unwrap();
         let token = "token-of-felix";
-        pm.db.insert_api_token(&crate::api::token_hash(token), "felix", "").await.unwrap();
+        pm.db.insert_api_token(&crate::api::token_hash(token), "felix", "", "", "").await.unwrap();
         let stored = (StatusCode::OK, String::new());
 
         // felix asks hbbs for a connection; hbbs passes a reference on to the device, which

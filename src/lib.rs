@@ -7,6 +7,7 @@ mod oidc;
 mod accounts;
 mod api;
 mod audit;
+mod login_check;
 mod mail;
 mod panel;
 mod peer;

@@ -1,8 +1,9 @@
 //! SimpleDesk: settings for signed-in users, read once at the start.
 //!
 //! TOKEN_DAYS: how many days a client stays signed in (default 14). The provider (Eider) has
-//! no refresh tokens, so SimpleDesk only learns at the next login that somebody lost the
-//! Lizenz. The default keeps that window at two weeks; "Sperren" in the panel ends it at once.
+//! no refresh tokens; login_check.rs asks Eider once a minute whether a login still holds, so
+//! a lost Lizenz ends it then. A provider without check endpoint is only asked at the next
+//! login; "Sperren" in the panel ends a login at once.
 //! PANEL_SESSION_HOURS: how many hours a login in the web panel lasts (default 8).
 //! ADMIN_USERS: user names at the provider, separated by commas, who are admins. Admins see and
 //! control every device and manage users and groups. Everybody else is a Benutzer.

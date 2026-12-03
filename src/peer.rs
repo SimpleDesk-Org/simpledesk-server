@@ -85,6 +85,8 @@ pub(crate) struct PeerMap {
     pub(crate) db: database::Database,
     // SimpleDesk: settings for signed-in users, shared by hbbs and the web panel.
     pub(crate) accounts: Arc<crate::accounts::Accounts>,
+    // SimpleDesk: what the regular check at the provider found (login_check.rs).
+    pub(crate) login_check: Arc<crate::login_check::State>,
 }
 
 impl PeerMap {
@@ -108,6 +110,7 @@ impl PeerMap {
             map: Default::default(),
             db: database::Database::new(&db).await?,
             accounts: Arc::new(crate::accounts::Accounts::from_args()),
+            login_check: Default::default(),
         };
         Ok(pm)
     }

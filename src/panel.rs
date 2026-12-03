@@ -125,8 +125,9 @@ impl Panel {
         }
     }
 
-    /// A new session for the user; the database keeps only its hash.
-    pub(crate) async fn start_session(&self, user: &str) -> ResultType<String> {
+    /// A new session for `user`, who signed in at the provider as `sub` with login `sid`; the
+    /// database keeps only its hash.
+    pub(crate) async fn start_session(&self, user: &str, sub: &str, sid: &str) -> ResultType<String> {
         let accounts = &self.pm.accounts;
         if let Err(err) = self
             .pm
@@ -137,7 +138,7 @@ impl Panel {
             log::warn!("SimpleDesk web panel: removing expired logins failed: {}", err);
         }
         let token = hex(&randombytes(32));
-        self.pm.db.insert_panel_session(&token_hash(&token), user).await?;
+        self.pm.db.insert_panel_session(&token_hash(&token), user, sub, sid).await?;
         Ok(token)
     }
 
@@ -641,6 +642,7 @@ pub(crate) async fn start(
         }
     };
     hbb_common::tokio::spawn(crate::audit::clean_up_regularly(panel.pm.clone()));
+    hbb_common::tokio::spawn(crate::login_check::run(panel.clone()));
     let addr = SocketAddr::new(bind_addr.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), port);
     match axum::Server::try_bind(&addr) {
         Ok(server) => {
@@ -1600,13 +1602,14 @@ async fn oidc_callback(
     if !query.error.is_empty() || query.code.is_empty() || query.state.is_empty() {
         return oidc_done(false, "Die Anmeldung wurde abgebrochen oder abgelehnt.");
     }
-    let (user, purpose) = match oidc.finish(&query.code, &query.state).await {
+    let (login, purpose) = match oidc.finish(&query.code, &query.state).await {
         Ok(done) => done,
         Err(err) => {
             log::warn!("SimpleDesk OIDC: login failed: {}", err);
             return oidc_done(false, "Die Anmeldung hat nicht geklappt. Bitte noch einmal versuchen.");
         }
     };
+    let user = login.user.clone();
     // An account from the provider has no password of its own here.
     let saved: ResultType<bool> = async {
         let db = &panel.pm.db;
@@ -1630,7 +1633,7 @@ async fn oidc_callback(
         }
     }
     match purpose {
-        Purpose::Panel => match panel.start_session(&user).await {
+        Purpose::Panel => match panel.start_session(&user, &login.sub, &login.sid).await {
             Ok(token) => {
                 log::info!("SimpleDesk web panel: {} signed in through {}", user, oidc.config.name);
                 let hours = panel.pm.accounts.session_hours;
@@ -1641,7 +1644,7 @@ async fn oidc_callback(
                 oidc_done(false, "Fehler beim Speichern.")
             }
         },
-        Purpose::Client(code) => match oidc.client_login_done(&code, &user).await {
+        Purpose::Client(code) => match oidc.client_login_done(&code, &login).await {
             // Naming the device makes a login for somebody else's device stand out.
             Some(device) => oidc_done(
                 true,
@@ -1807,7 +1810,7 @@ mod tests {
     /// A session as the provider login leaves it (the login itself is tested in oidc.rs).
     async fn signed_in(panel: &Arc<Panel>, user: &str) -> String {
         panel.pm.db.ensure_external_user(user).await.unwrap();
-        format!("{}={}", COOKIE_NAME, panel.start_session(user).await.unwrap())
+        format!("{}={}", COOKIE_NAME, panel.start_session(user, "", "").await.unwrap())
     }
 
     #[hbb_common::tokio::test]
@@ -1932,7 +1935,7 @@ mod tests {
         assert!(page.contains("anna") && page.contains("Admin") && page.contains("Benutzer"), "{page}");
 
         // "Abmelden" ends the client tokens and panel sessions of anna.
-        db.insert_api_token(&token_hash("token-of-anna"), "anna", "Anna-PC").await.unwrap();
+        db.insert_api_token(&token_hash("token-of-anna"), "anna", "Anna-PC", "", "").await.unwrap();
         let res = send(&panel, post_form_with("/users/signout", "name=anna", &felix)).await;
         assert_eq!(location(&res), "/users");
         assert_eq!(crate::api::token_user(&panel.pm, "token-of-anna").await, None);
@@ -1940,12 +1943,12 @@ mod tests {
 
         // "Sperren" does the same, and anna stays out until "Entsperren".
         let anna = signed_in(&panel, "anna").await;
-        db.insert_api_token(&token_hash("token-of-anna"), "anna", "Anna-PC").await.unwrap();
+        db.insert_api_token(&token_hash("token-of-anna"), "anna", "Anna-PC", "", "").await.unwrap();
         send(&panel, post_form_with("/users/block", "name=anna", &felix)).await;
         assert!(db.is_blocked("anna").await.unwrap());
         assert_eq!(crate::api::token_user(&panel.pm, "token-of-anna").await, None);
         assert_eq!(location(&send(&panel, get("/", Some(&anna))).await), "/login");
-        let anna = format!("{}={}", COOKIE_NAME, panel.start_session("anna").await.unwrap());
+        let anna = format!("{}={}", COOKIE_NAME, panel.start_session("anna", "", "").await.unwrap());
         assert_eq!(location(&send(&panel, get("/", Some(&anna))).await), "/login");
         let page = body(send(&panel, get("/users", Some(&felix))).await).await;
         assert!(page.contains("gesperrt") && page.contains("Entsperren"), "{page}");
@@ -2259,7 +2262,7 @@ mod tests {
         let felix = signed_in(&panel, "felix").await;
         let anna = signed_in(&panel, "anna").await;
         send(&panel, post_form_with("/devices/assign", "id=Alt-PC&owner=anna&group=", &felix)).await;
-        db.insert_api_token(&token_hash("token-on-alt"), "anna", "Alt-PC").await.unwrap();
+        db.insert_api_token(&token_hash("token-on-alt"), "anna", "Alt-PC", "", "").await.unwrap();
         assert!(panel.pm.get("Alt-PC").await.is_some());
 
         // Only admins delete, and they find the button next to each device.
